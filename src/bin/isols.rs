@@ -30,7 +30,7 @@ fn mode_string(m: u32) -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: isols <image.iso>            # header + recursive listing");
+    eprintln!("usage: isols <image.iso> [--joliet]  # header + recursive listing");
     eprintln!("       isols <image.iso> cat <path> # write a file's contents to stdout");
     std::process::exit(2);
 }
@@ -47,6 +47,24 @@ fn main() {
     });
 
     match args.get(1).map(String::as_str) {
+        Some("--joliet") => {
+            let Some(j) = iso.joliet.clone() else {
+                eprintln!("isols: {path}: no Joliet extensions");
+                std::process::exit(1);
+            };
+            println!("Volume      : {}", j.volume_id);
+            println!("Joliet level: {}", j.level);
+            println!("Root extent : {}\n", j.root.extent_lba);
+            for (p, e) in iso.walk_from(&j.root).expect("walk") {
+                println!(
+                    "{} [LSN {:>6}] {:>10} {}  {p}",
+                    if e.is_dir { "d" } else { "-" },
+                    e.extent_lba,
+                    e.size,
+                    e.time.format_utc()
+                );
+            }
+        }
         None => {
             println!("Volume      : {}", iso.pvd.volume_id);
             println!("System      : {}", iso.pvd.system_id);

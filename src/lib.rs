@@ -8,6 +8,7 @@ use std::path::Path;
 pub const SECTOR_SIZE: u64 = 2048;
 const PVD_SECTOR: u64 = 16;
 const MAX_DEPTH: usize = 32;
+const MAX_DESCRIPTORS: u64 = 64;
 
 #[derive(Debug)]
 pub enum Error {
@@ -157,6 +158,8 @@ pub struct DirRecord {
     pub is_dir: bool,
     pub time: DirTime,
     pub rr: RockRidge,
+    /// True for records read from a Joliet (UCS-2) directory tree.
+    pub joliet: bool,
 }
 
 impl DirRecord {
@@ -170,6 +173,10 @@ impl DirRecord {
     }
 
     pub fn display_name(&self) -> String {
+        if self.joliet {
+            // Joliet names keep their case; only the ";1" version suffix is dropped.
+            return name_translate(self.name.as_bytes(), 3);
+        }
         match &self.rr.name {
             Some(n) if !n.is_empty() => n.clone(),
             _ => self.translated_name(),
@@ -300,6 +307,21 @@ fn parse_sl_components(mut comps: &[u8], entry_continues: bool, out: &mut Vec<u8
 }
 
 pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
+    parse_dir_record_ext(b, false)
+}
+
+/// Decode a big-endian UCS-2/UTF-16 Joliet name.
+fn decode_ucs2_be(raw: &[u8]) -> String {
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Parse a directory record. Joliet records (`joliet == true`) have UCS-2 names
+/// and no Rock Ridge data.
+pub fn parse_dir_record_ext(b: &[u8], joliet: bool) -> Result<DirRecord, Error> {
     if b.len() < 34 || (b[0] as usize) > b.len() || b[0] < 34 {
         return Err(Error::BadRecord);
     }
@@ -312,11 +334,12 @@ pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
     let name = match raw {
         [0] => ".".to_string(),
         [1] => "..".to_string(),
+        _ if joliet => decode_ucs2_be(raw),
         _ => String::from_utf8_lossy(raw).to_string(),
     };
     // A padding byte follows the name when the name length is even.
     let su_start = 33 + name_len + usize::from(name_len % 2 == 0);
-    let rr = if su_start < rec_len {
+    let rr = if !joliet && su_start < rec_len {
         parse_rock_ridge(&b[su_start..rec_len])
     } else {
         RockRidge::default()
@@ -328,6 +351,7 @@ pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
         is_dir: b[25] & 0x02 != 0,
         time: DirTime::parse(&b[18..25]),
         rr,
+        joliet,
     })
 }
 
@@ -351,9 +375,19 @@ fn text(b: &[u8]) -> String {
         .to_string()
 }
 
+/// The Joliet Supplementary Volume Descriptor, if the image has one.
+#[derive(Debug, Clone)]
+pub struct JolietInfo {
+    /// Joliet level 1, 2 or 3 (from the escape sequence `%/@`, `%/C`, `%/E`).
+    pub level: u8,
+    pub volume_id: String,
+    pub root: DirRecord,
+}
+
 pub struct Iso<R: Read + Seek> {
     reader: R,
     pub pvd: PrimaryVolumeDescriptor,
+    pub joliet: Option<JolietInfo>,
 }
 
 impl Iso<File> {
@@ -364,10 +398,12 @@ impl Iso<File> {
 
 impl<R: Read + Seek> Iso<R> {
     pub fn new(mut reader: R) -> Result<Self, Error> {
-        // Volume descriptors start at sector 16; scan until the terminator (type 255).
+        // Volume descriptors start at sector 16 and run until the terminator (type 255).
         let mut sector = [0u8; SECTOR_SIZE as usize];
+        let mut pvd_sector: Option<[u8; SECTOR_SIZE as usize]> = None;
+        let mut joliet: Option<JolietInfo> = None;
         let mut lba = PVD_SECTOR;
-        loop {
+        while lba < PVD_SECTOR + MAX_DESCRIPTORS {
             reader.seek(SeekFrom::Start(lba * SECTOR_SIZE))?;
             reader
                 .read_exact(&mut sector)
@@ -376,11 +412,30 @@ impl<R: Read + Seek> Iso<R> {
                 return Err(Error::NotIso9660);
             }
             match sector[0] {
-                1 => break,
-                255 => return Err(Error::NotIso9660),
-                _ => lba += 1,
+                1 if pvd_sector.is_none() => pvd_sector = Some(sector),
+                2 if joliet.is_none() => {
+                    let level = match &sector[88..91] {
+                        b"%/@" => 1,
+                        b"%/C" => 2,
+                        b"%/E" => 3,
+                        _ => 0, // some other supplementary descriptor
+                    };
+                    if level != 0 {
+                        joliet = Some(JolietInfo {
+                            level,
+                            volume_id: decode_ucs2_be(&sector[40..72])
+                                .trim_end_matches([' ', '\0'])
+                                .to_string(),
+                            root: parse_dir_record_ext(&sector[156..190], true)?,
+                        });
+                    }
+                }
+                255 => break,
+                _ => {}
             }
+            lba += 1;
         }
+        let sector = pvd_sector.ok_or(Error::NotIso9660)?;
         let pvd = PrimaryVolumeDescriptor {
             system_id: text(&sector[8..40]),
             volume_id: text(&sector[40..72]),
@@ -388,10 +443,14 @@ impl<R: Read + Seek> Iso<R> {
             logical_block_size: u16::from_le_bytes([sector[128], sector[129]]),
             root: parse_dir_record(&sector[156..190])?,
         };
-        Ok(Iso { reader, pvd })
+        Ok(Iso {
+            reader,
+            pvd,
+            joliet,
+        })
     }
 
-    /// List the entries of a directory extent (no Rock Ridge/Joliet yet).
+    /// List the entries of a directory extent (Rock Ridge or Joliet, as `dir` says).
     pub fn read_dir(&mut self, dir: &DirRecord) -> Result<Vec<DirRecord>, Error> {
         let mut data = vec![0u8; dir.size as usize];
         self.reader
@@ -410,7 +469,7 @@ impl<R: Read + Seek> Iso<R> {
             if pos + len > data.len() {
                 return Err(Error::BadRecord);
             }
-            out.push(parse_dir_record(&data[pos..pos + len])?);
+            out.push(parse_dir_record_ext(&data[pos..pos + len], dir.joliet)?);
             pos += len;
         }
         Ok(out)
@@ -425,8 +484,20 @@ impl<R: Read + Seek> Iso<R> {
     /// `.` and `..` entries are skipped.
     pub fn walk(&mut self) -> Result<Vec<(String, DirRecord)>, Error> {
         let root = self.pvd.root.clone();
+        self.walk_from(&root)
+    }
+
+    /// Like [`walk`](Self::walk) but over the Joliet tree. `None` if the image has no Joliet.
+    pub fn walk_joliet(&mut self) -> Result<Option<Vec<(String, DirRecord)>>, Error> {
+        match self.joliet.clone() {
+            Some(j) => Ok(Some(self.walk_from(&j.root)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn walk_from(&mut self, root: &DirRecord) -> Result<Vec<(String, DirRecord)>, Error> {
         let mut out = Vec::new();
-        self.walk_dir(&root, "", 0, &mut out)?;
+        self.walk_dir(root, "", 0, &mut out)?;
         Ok(out)
     }
 
@@ -467,7 +538,13 @@ impl<R: Read + Seek> Iso<R> {
     /// Find an entry by path such as `/sub/b.txt`. Matching ignores case and the
     /// `;1` version suffix, since plain ISO 9660 names are uppercase and versioned.
     pub fn find(&mut self, path: &str) -> Result<Option<DirRecord>, Error> {
-        let mut cur = self.pvd.root.clone();
+        let root = self.pvd.root.clone();
+        self.find_in(&root, path)
+    }
+
+    /// Like [`find`](Self::find) but starting from `root` (for example the Joliet root).
+    pub fn find_in(&mut self, root: &DirRecord, path: &str) -> Result<Option<DirRecord>, Error> {
+        let mut cur = root.clone();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             let want = normalize(part);
             let found = self.read_dir(&cur)?.into_iter().find(|r| {
@@ -851,5 +928,95 @@ mod tests {
         r[18..25].copy_from_slice(&[126, 12, 2, 13, 6, 41, 0]);
         let rec = parse_dir_record(&r).unwrap();
         assert_eq!(rec.time.format_utc(), "Dec 02 2026 13:06:41");
+    }
+
+    fn ucs2(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect()
+    }
+
+    /// Image with both trees. Sectors: 16 PVD, 17 Joliet SVD, 18 terminator,
+    /// 19 plain root, 20 Joliet root, 21 file data (shared).
+    fn with_joliet() -> Vec<u8> {
+        let ss = SECTOR_SIZE as usize;
+        let mut img = vec![0u8; 24 * ss];
+
+        let pvd = 16 * ss;
+        img[pvd] = 1;
+        put(&mut img, pvd + 1, b"CD001");
+        put(&mut img, pvd + 40, b"PLAINVOL                        ");
+        let mut r = record(&[0], 19, 2048, true);
+        r.truncate(34);
+        r[0] = 34;
+        put(&mut img, pvd + 156, &r);
+
+        let svd = 17 * ss;
+        img[svd] = 2;
+        put(&mut img, svd + 1, b"CD001");
+        put(&mut img, svd + 40, &ucs2("JOLIETVOL"));
+        put(&mut img, svd + 88, b"%/E");
+        let mut r = record(&[0], 20, 2048, true);
+        r.truncate(34);
+        r[0] = 34;
+        put(&mut img, svd + 156, &r);
+
+        let term = 18 * ss;
+        img[term] = 255;
+        put(&mut img, term + 1, b"CD001");
+
+        let mut plain = Vec::new();
+        plain.extend(record(&[0], 19, 2048, true));
+        plain.extend(record(&[1], 19, 2048, true));
+        plain.extend(record(b"UNI.TXT;1", 21, 6, false));
+        put(&mut img, 19 * ss, &plain);
+
+        let mut jol = Vec::new();
+        jol.extend(record(&[0], 20, 2048, true));
+        jol.extend(record(&[1], 20, 2048, true));
+        jol.extend(record(&ucs2("Ünï Ça.TXT;1"), 21, 6, false));
+        put(&mut img, 20 * ss, &jol);
+
+        put(&mut img, 21 * ss, b"hello\n");
+        img
+    }
+
+    #[test]
+    fn detects_joliet_descriptor() {
+        let iso = Iso::new(Cursor::new(with_joliet())).unwrap();
+        assert_eq!(iso.pvd.volume_id, "PLAINVOL");
+        let j = iso.joliet.as_ref().expect("joliet");
+        assert_eq!(j.level, 3);
+        assert_eq!(j.volume_id, "JOLIETVOL");
+        assert_eq!(j.root.extent_lba, 20);
+        assert_ne!(j.root.extent_lba, iso.pvd.root.extent_lba);
+    }
+
+    #[test]
+    fn walks_joliet_tree_with_unicode_names() {
+        let mut iso = Iso::new(Cursor::new(with_joliet())).unwrap();
+        let plain: Vec<_> = iso.walk().unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(plain, vec!["/uni.txt"]);
+        let jol: Vec<_> = iso
+            .walk_joliet()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(jol, vec!["/Ünï Ça.TXT"]); // case kept, ";1" dropped
+    }
+
+    #[test]
+    fn reads_file_through_joliet_path() {
+        let mut iso = Iso::new(Cursor::new(with_joliet())).unwrap();
+        let root = iso.joliet.clone().unwrap().root;
+        let rec = iso.find_in(&root, "/Ünï Ça.TXT").unwrap().expect("found");
+        assert_eq!(iso.read_file(&rec).unwrap(), b"hello\n");
+    }
+
+    #[test]
+    fn image_without_joliet_has_none() {
+        let mut iso = Iso::new(Cursor::new(synthetic())).unwrap();
+        assert!(iso.joliet.is_none());
+        assert!(iso.walk_joliet().unwrap().is_none());
     }
 }
