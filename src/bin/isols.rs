@@ -1,6 +1,34 @@
 use iso9660_rs::Iso;
 use std::io::Write;
 
+fn mode_string(m: u32) -> String {
+    let kind = match m & 0o170000 {
+        0o040000 => 'd',
+        0o100000 => '-',
+        0o120000 => 'l',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '?',
+    };
+    let mut out = String::from(kind);
+    for (bit, ch) in [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ] {
+        out.push(if m & bit != 0 { ch } else { '-' });
+    }
+    out
+}
+
 fn usage() -> ! {
     eprintln!("usage: isols <image.iso>            # header + recursive listing");
     eprintln!("       isols <image.iso> cat <path> # write a file's contents to stdout");
@@ -26,19 +54,18 @@ fn main() {
             println!("Space (blks): {}", iso.pvd.volume_space_size);
             println!("Root extent : {}\n", iso.pvd.root.extent_lba);
             for (p, e) in iso.walk().expect("walk") {
-                // Show names as libcdio does (lowercase, ";1" stripped).
-                let p = p
-                    .split('/')
-                    .map(|c| iso9660_rs::name_translate(c.as_bytes(), 0))
-                    .collect::<Vec<_>>()
-                    .join("/");
-                println!(
-                    "{} [LSN {:>6}] {:>10}  {}",
-                    if e.is_dir { "d" } else { "-" },
-                    e.extent_lba,
-                    e.size,
-                    p
-                );
+                // Like `ls -l` when Rock Ridge PX data is present.
+                let perms = match e.rr.mode {
+                    Some(m) => format!(
+                        "{} {:>2} {:>5} {:>5}",
+                        mode_string(m),
+                        e.rr.nlinks.unwrap_or(1),
+                        e.rr.uid.unwrap_or(0),
+                        e.rr.gid.unwrap_or(0)
+                    ),
+                    None => (if e.is_dir { "d" } else { "-" }).to_string(),
+                };
+                println!("{perms} [LSN {:>6}] {:>10}  {p}", e.extent_lba, e.size);
             }
         }
         Some("cat") => {

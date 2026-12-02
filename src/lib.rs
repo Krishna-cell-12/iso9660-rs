@@ -36,6 +36,18 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Rock Ridge (RRIP) attributes found in a record's System Use area.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RockRidge {
+    /// Alternate (POSIX) name from `NM` entries.
+    pub name: Option<String>,
+    /// `PX`: st_mode, st_nlink, st_uid, st_gid.
+    pub mode: Option<u32>,
+    pub nlinks: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
 /// A parsed directory record (ECMA-119 section 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirRecord {
@@ -43,6 +55,123 @@ pub struct DirRecord {
     pub extent_lba: u32,
     pub size: u32,
     pub is_dir: bool,
+    pub rr: RockRidge,
+}
+
+impl DirRecord {
+    /// Rock Ridge name if present, otherwise the libcdio-style translated ISO name.
+    pub fn display_name(&self) -> String {
+        match &self.rr.name {
+            Some(n) if !n.is_empty() => n.clone(),
+            _ => self.translated_name(),
+        }
+    }
+}
+
+const RR_NM_CONTINUE: u8 = 1;
+const RR_NM_CURRENT: u8 = 2;
+const RR_NM_PARENT: u8 = 4;
+const RR_NAME_MAX: usize = 254; // libcdio truncates names at this length
+
+/// Parse the System Use area for Rock Ridge `NM` and `PX` entries
+/// (modelled on `get_rock_ridge_filename` in libcdio's rock.c).
+/// Other entries (SP, CE, ER, TF, SL ...) are skipped; `CE` continuation areas
+/// are not followed yet.
+pub fn parse_rock_ridge(su: &[u8]) -> RockRidge {
+    let mut rr = RockRidge::default();
+    let mut name: Vec<u8> = Vec::new();
+    let mut have_name = false;
+    let mut truncated = false;
+    let mut pos = 0usize;
+
+    // There may be one byte of padding at the end.
+    while su.len() - pos > 1 {
+        let rest = &su[pos..];
+        if rest.len() < 4 {
+            break;
+        }
+        let len = rest[2] as usize; // byte 2 is the entry length
+        if len < 4 || len > rest.len() {
+            break;
+        }
+        let entry = &rest[..len];
+        match &entry[0..2] {
+            b"NM" => {
+                if len < 5 {
+                    break;
+                }
+                have_name = true;
+                let flags = entry[4];
+                if truncated {
+                    // keep scanning for other fields, but ignore more name data
+                } else if flags & RR_NM_PARENT != 0 {
+                    if name.len() + 2 >= RR_NAME_MAX {
+                        truncated = true;
+                    } else {
+                        name.extend_from_slice(b"..");
+                    }
+                } else if flags & RR_NM_CURRENT != 0 {
+                    if name.len() + 1 >= RR_NAME_MAX {
+                        truncated = true;
+                    } else {
+                        name.push(b'.');
+                    }
+                } else if flags & !RR_NM_CONTINUE != 0 {
+                    // unsupported flag combination: ignore this entry
+                } else if name.len() + len - 5 >= RR_NAME_MAX {
+                    truncated = true;
+                } else {
+                    name.extend_from_slice(&entry[5..len]);
+                }
+            }
+            b"PX" => {
+                if len < 36 {
+                    break;
+                }
+                rr.mode = Some(le32(entry, 4));
+                rr.nlinks = Some(le32(entry, 12));
+                rr.uid = Some(le32(entry, 20));
+                rr.gid = Some(le32(entry, 28));
+            }
+            _ => {}
+        }
+        pos += len;
+    }
+    if have_name {
+        rr.name = Some(String::from_utf8_lossy(&name).into_owned());
+    }
+    rr
+}
+
+pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
+    if b.len() < 34 || (b[0] as usize) > b.len() || b[0] < 34 {
+        return Err(Error::BadRecord);
+    }
+    let rec_len = b[0] as usize;
+    let name_len = b[32] as usize;
+    if 33 + name_len > rec_len {
+        return Err(Error::BadRecord);
+    }
+    let raw = &b[33..33 + name_len];
+    let name = match raw {
+        [0] => ".".to_string(),
+        [1] => "..".to_string(),
+        _ => String::from_utf8_lossy(raw).to_string(),
+    };
+    // A padding byte follows the name when the name length is even.
+    let su_start = 33 + name_len + usize::from(name_len % 2 == 0);
+    let rr = if su_start < rec_len {
+        parse_rock_ridge(&b[su_start..rec_len])
+    } else {
+        RockRidge::default()
+    };
+    Ok(DirRecord {
+        name,
+        extent_lba: le32(b, 2),
+        size: le32(b, 10),
+        is_dir: b[25] & 0x02 != 0,
+        rr,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -60,29 +189,9 @@ fn le32(b: &[u8], off: usize) -> u32 {
 
 /// ISO 9660 "a-characters" fields are space padded.
 fn text(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).trim_end_matches([' ', '\0']).to_string()
-}
-
-pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
-    if b.len() < 34 || (b[0] as usize) > b.len() || b[0] < 34 {
-        return Err(Error::BadRecord);
-    }
-    let name_len = b[32] as usize;
-    if 33 + name_len > b[0] as usize {
-        return Err(Error::BadRecord);
-    }
-    let raw = &b[33..33 + name_len];
-    let name = match raw {
-        [0] => ".".to_string(),
-        [1] => "..".to_string(),
-        _ => String::from_utf8_lossy(raw).to_string(),
-    };
-    Ok(DirRecord {
-        name,
-        extent_lba: le32(b, 2),
-        size: le32(b, 10),
-        is_dir: b[25] & 0x02 != 0,
-    })
+    String::from_utf8_lossy(b)
+        .trim_end_matches([' ', '\0'])
+        .to_string()
 }
 
 pub struct Iso<R: Read + Seek> {
@@ -103,7 +212,9 @@ impl<R: Read + Seek> Iso<R> {
         let mut lba = PVD_SECTOR;
         loop {
             reader.seek(SeekFrom::Start(lba * SECTOR_SIZE))?;
-            reader.read_exact(&mut sector).map_err(|_| Error::NotIso9660)?;
+            reader
+                .read_exact(&mut sector)
+                .map_err(|_| Error::NotIso9660)?;
             if &sector[1..6] != b"CD001" {
                 return Err(Error::NotIso9660);
             }
@@ -126,7 +237,8 @@ impl<R: Read + Seek> Iso<R> {
     /// List the entries of a directory extent (no Rock Ridge/Joliet yet).
     pub fn read_dir(&mut self, dir: &DirRecord) -> Result<Vec<DirRecord>, Error> {
         let mut data = vec![0u8; dir.size as usize];
-        self.reader.seek(SeekFrom::Start(dir.extent_lba as u64 * SECTOR_SIZE))?;
+        self.reader
+            .seek(SeekFrom::Start(dir.extent_lba as u64 * SECTOR_SIZE))?;
         self.reader.read_exact(&mut data)?;
 
         let mut out = Vec::new();
@@ -177,7 +289,7 @@ impl<R: Read + Seek> Iso<R> {
             if rec.name == "." || rec.name == ".." {
                 continue;
             }
-            let path = format!("{prefix}/{}", rec.name);
+            let path = format!("{prefix}/{}", rec.display_name());
             out.push((path.clone(), rec.clone()));
             if rec.is_dir {
                 self.walk_dir(&rec, &path, depth + 1, out)?;
@@ -189,7 +301,8 @@ impl<R: Read + Seek> Iso<R> {
     /// Read the contents of a file record.
     pub fn read_file(&mut self, rec: &DirRecord) -> Result<Vec<u8>, Error> {
         let mut data = vec![0u8; rec.size as usize];
-        self.reader.seek(SeekFrom::Start(rec.extent_lba as u64 * SECTOR_SIZE))?;
+        self.reader
+            .seek(SeekFrom::Start(rec.extent_lba as u64 * SECTOR_SIZE))?;
         self.reader.read_exact(&mut data)?;
         Ok(data)
     }
@@ -200,10 +313,11 @@ impl<R: Read + Seek> Iso<R> {
         let mut cur = self.pvd.root.clone();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             let want = normalize(part);
-            let found = self
-                .read_dir(&cur)?
-                .into_iter()
-                .find(|r| r.name != "." && r.name != ".." && normalize(&r.name) == want);
+            let found = self.read_dir(&cur)?.into_iter().find(|r| {
+                r.name != "."
+                    && r.name != ".."
+                    && (r.display_name() == part || normalize(&r.name) == want)
+            });
             match found {
                 Some(r) => cur = r,
                 None => return Ok(None),
@@ -265,11 +379,38 @@ mod tests {
     }
 
     fn record(name: &[u8], lba: u32, size: u32, dir: bool) -> Vec<u8> {
-        let mut len = 33 + name.len();
+        record_su(name, lba, size, dir, &[])
+    }
+
+    fn nm(flags: u8, name: &[u8]) -> Vec<u8> {
+        let mut e = vec![b'N', b'M', (5 + name.len()) as u8, 1, flags];
+        e.extend_from_slice(name);
+        e
+    }
+
+    fn both32(v: u32) -> Vec<u8> {
+        let mut b = v.to_le_bytes().to_vec();
+        b.extend_from_slice(&v.to_be_bytes());
+        b
+    }
+
+    fn px(mode: u32, nlinks: u32, uid: u32, gid: u32) -> Vec<u8> {
+        let mut e = vec![b'P', b'X', 36, 1];
+        for v in [mode, nlinks, uid, gid] {
+            e.extend(both32(v));
+        }
+        e
+    }
+
+    fn record_su(name: &[u8], lba: u32, size: u32, dir: bool, su: &[u8]) -> Vec<u8> {
+        let pad = usize::from(name.len() % 2 == 0);
+        let mut len = 33 + name.len() + pad + su.len();
         if len % 2 == 1 {
             len += 1;
         }
         let mut r = vec![0u8; len];
+        let su_at = 33 + name.len() + pad;
+        r[su_at..su_at + su.len()].copy_from_slice(su);
         r[0] = len as u8;
         r[2..6].copy_from_slice(&lba.to_le_bytes());
         r[10..14].copy_from_slice(&size.to_le_bytes());
@@ -330,7 +471,12 @@ mod tests {
     #[test]
     fn lists_root() {
         let mut iso = Iso::new(Cursor::new(synthetic())).unwrap();
-        let names: Vec<_> = iso.read_root().unwrap().into_iter().map(|r| (r.name, r.is_dir)).collect();
+        let names: Vec<_> = iso
+            .read_root()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.name, r.is_dir))
+            .collect();
         assert_eq!(
             names,
             vec![
@@ -352,7 +498,7 @@ mod tests {
     fn walks_recursively() {
         let mut iso = Iso::new(Cursor::new(synthetic())).unwrap();
         let paths: Vec<_> = iso.walk().unwrap().into_iter().map(|(p, _)| p).collect();
-        assert_eq!(paths, vec!["/A.TXT;1", "/SUB", "/SUB/B.TXT;1"]);
+        assert_eq!(paths, vec!["/a.txt", "/sub", "/sub/b.txt"]);
     }
 
     #[test]
@@ -379,5 +525,73 @@ mod tests {
         assert_eq!(t("AB\0CD"), "ab"); // stops at NUL
         // Joliet keeps case
         assert_eq!(name_translate(b"MiXed;1", 3), "MiXed");
+    }
+
+    #[test]
+    fn parses_rock_ridge_nm_and_px() {
+        let mut su = nm(0, b"hello-world.txt");
+        su.extend(px(0o100644, 1, 1000, 1000));
+        let rec = parse_dir_record(&record_su(b"HELLO_~1.TXT;1", 20, 6, false, &su)).unwrap();
+        assert_eq!(rec.rr.name.as_deref(), Some("hello-world.txt"));
+        assert_eq!(rec.rr.mode, Some(0o100644));
+        assert_eq!(
+            (rec.rr.nlinks, rec.rr.uid, rec.rr.gid),
+            (Some(1), Some(1000), Some(1000))
+        );
+        assert_eq!(rec.display_name(), "hello-world.txt");
+    }
+
+    #[test]
+    fn rock_ridge_name_split_across_entries() {
+        let mut su = nm(RR_NM_CONTINUE, b"a-rather-");
+        su.extend(nm(0, b"long-name"));
+        let rec = parse_dir_record(&record_su(b"A.;1", 20, 0, false, &su)).unwrap();
+        assert_eq!(rec.rr.name.as_deref(), Some("a-rather-long-name"));
+    }
+
+    #[test]
+    fn rock_ridge_current_and_parent() {
+        assert_eq!(
+            parse_rock_ridge(&nm(RR_NM_CURRENT, b"")).name.as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            parse_rock_ridge(&nm(RR_NM_PARENT, b"")).name.as_deref(),
+            Some("..")
+        );
+    }
+
+    #[test]
+    fn rock_ridge_tolerates_garbage() {
+        // truncated entry, zero length, padding byte: must not panic
+        assert_eq!(parse_rock_ridge(&[b'N', b'M']), RockRidge::default());
+        assert_eq!(
+            parse_rock_ridge(&[b'N', b'M', 0, 1, 0]),
+            RockRidge::default()
+        );
+        assert_eq!(
+            parse_rock_ridge(&[b'N', b'M', 200, 1, 0, b'x']),
+            RockRidge::default()
+        );
+        assert_eq!(parse_rock_ridge(&[0]), RockRidge::default());
+        assert_eq!(parse_rock_ridge(&[]), RockRidge::default());
+    }
+
+    #[test]
+    fn find_uses_rock_ridge_name() {
+        let ss = SECTOR_SIZE as usize;
+        let mut img = synthetic();
+        let su = nm(0, b"Real-Name.txt");
+        let mut root = Vec::new();
+        root.extend(record(&[0], 18, 2048, true));
+        root.extend(record(&[1], 18, 2048, true));
+        root.extend(record_su(b"REAL_N~1.TXT;1", 20, 6, false, &su));
+        img[18 * ss..18 * ss + root.len()].copy_from_slice(&root);
+        let mut iso = Iso::new(Cursor::new(img)).unwrap();
+        let rec = iso
+            .find("/Real-Name.txt")
+            .unwrap()
+            .expect("found by RR name");
+        assert_eq!(iso.read_file(&rec).unwrap(), b"hello\n");
     }
 }
