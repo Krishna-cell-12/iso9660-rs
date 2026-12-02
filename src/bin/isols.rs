@@ -65,7 +65,16 @@ fn main() {
                     ),
                     None => (if e.is_dir { "d" } else { "-" }).to_string(),
                 };
-                println!("{perms} [LSN {:>6}] {:>10}  {p}", e.extent_lba, e.size);
+                let target = match &e.rr.symlink {
+                    Some(t) => format!(" -> {t}"),
+                    None => String::new(),
+                };
+                println!(
+                    "{perms} [LSN {:>6}] {:>10} {}  {p}{target}",
+                    e.extent_lba,
+                    e.display_size(),
+                    e.time.format_utc()
+                );
             }
         }
         Some("cat") => {

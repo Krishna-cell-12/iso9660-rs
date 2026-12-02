@@ -46,6 +46,106 @@ pub struct RockRidge {
     pub nlinks: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
+    /// Symlink target from `SL` entries.
+    pub symlink: Option<String>,
+}
+
+/// The 7-byte recording date and time of a directory record (ECMA-119 9.1.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirTime {
+    /// Years since 1900.
+    pub years_since_1900: u8,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// Offset from GMT in 15-minute units, -48..=52.
+    pub gmt_offset: i8,
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+impl DirTime {
+    pub fn parse(b: &[u8]) -> DirTime {
+        DirTime {
+            years_since_1900: b[0],
+            month: b[1],
+            day: b[2],
+            hour: b[3],
+            minute: b[4],
+            second: b[5],
+            gmt_offset: b[6] as i8,
+        }
+    }
+
+    /// ECMA-119: all-zero means "not specified". libcdio shows the Unix epoch for it.
+    fn is_unspecified(&self) -> bool {
+        self.years_since_1900 == 0
+            && self.month == 0
+            && self.day == 0
+            && self.hour == 0
+            && self.minute == 0
+            && self.second == 0
+    }
+
+    /// Seconds since the Unix epoch (UTC), applying the GMT offset like
+    /// libcdio's `iso9660_get_dtime` does.
+    pub fn unix_seconds(&self) -> i64 {
+        if self.is_unspecified() {
+            return 0;
+        }
+        let days = days_from_civil(
+            1900 + self.years_since_1900 as i64,
+            self.month.max(1) as i64,
+            self.day.max(1) as i64,
+        );
+        days * 86400 + self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64
+            - self.gmt_offset as i64 * 15 * 60
+    }
+
+    /// `Mon DD YYYY HH:MM:SS` in UTC, the format `iso-info` uses
+    /// (it shows local time; the two agree when the machine's timezone is UTC).
+    pub fn format_utc(&self) -> String {
+        let t = self.unix_seconds();
+        let (y, m, d) = civil_from_days(t.div_euclid(86400));
+        let sod = t.rem_euclid(86400);
+        format!(
+            "{} {:02} {} {:02}:{:02}:{:02}",
+            MONTHS[(m - 1) as usize],
+            d,
+            y,
+            sod / 3600,
+            sod % 3600 / 60,
+            sod % 60
+        )
+    }
 }
 
 /// A parsed directory record (ECMA-119 section 9.1).
@@ -55,11 +155,20 @@ pub struct DirRecord {
     pub extent_lba: u32,
     pub size: u32,
     pub is_dir: bool,
+    pub time: DirTime,
     pub rr: RockRidge,
 }
 
 impl DirRecord {
     /// Rock Ridge name if present, otherwise the libcdio-style translated ISO name.
+    /// Size as libcdio's `iso-info` displays it: the link target's length for symlinks.
+    pub fn display_size(&self) -> u32 {
+        match &self.rr.symlink {
+            Some(t) => t.len() as u32,
+            None => self.size,
+        }
+    }
+
     pub fn display_name(&self) -> String {
         match &self.rr.name {
             Some(n) if !n.is_empty() => n.clone(),
@@ -71,6 +180,10 @@ impl DirRecord {
 const RR_NM_CONTINUE: u8 = 1;
 const RR_NM_CURRENT: u8 = 2;
 const RR_NM_PARENT: u8 = 4;
+const SL_CONTINUE: u8 = 1;
+const SL_CURRENT: u8 = 2;
+const SL_PARENT: u8 = 4;
+const SL_ROOT: u8 = 8;
 const RR_NAME_MAX: usize = 254; // libcdio truncates names at this length
 
 /// Parse the System Use area for Rock Ridge `NM` and `PX` entries
@@ -82,6 +195,7 @@ pub fn parse_rock_ridge(su: &[u8]) -> RockRidge {
     let mut name: Vec<u8> = Vec::new();
     let mut have_name = false;
     let mut truncated = false;
+    let mut symlink: Option<Vec<u8>> = None;
     let mut pos = 0usize;
 
     // There may be one byte of padding at the end.
@@ -124,6 +238,13 @@ pub fn parse_rock_ridge(su: &[u8]) -> RockRidge {
                     name.extend_from_slice(&entry[5..len]);
                 }
             }
+            b"SL" => {
+                if len < 5 {
+                    break;
+                }
+                let target = symlink.get_or_insert_with(Vec::new);
+                parse_sl_components(&entry[5..], entry[4] & SL_CONTINUE != 0, target);
+            }
             b"PX" => {
                 if len < 36 {
                     break;
@@ -140,7 +261,42 @@ pub fn parse_rock_ridge(su: &[u8]) -> RockRidge {
     if have_name {
         rr.name = Some(String::from_utf8_lossy(&name).into_owned());
     }
+    rr.symlink = symlink.map(|t| String::from_utf8_lossy(&t).into_owned());
     rr
+}
+
+/// Append the path components of one `SL` entry to `out`.
+/// Each component is `flags, len, text`. Components are joined with `/` unless
+/// the component is continued (`SL_CONTINUE`) or is a root (`/`) component.
+/// `entry_continues` is the SL entry's own continue flag: the path goes on in
+/// the next SL entry.
+fn parse_sl_components(mut comps: &[u8], entry_continues: bool, out: &mut Vec<u8>) {
+    while comps.len() >= 2 {
+        let flags = comps[0];
+        let clen = comps[1] as usize;
+        if clen > comps.len() - 2 {
+            return; // malformed
+        }
+        let text = &comps[2..2 + clen];
+        let mut is_root = false;
+        match flags & !SL_CONTINUE {
+            0 => out.extend_from_slice(text),
+            SL_PARENT => out.extend_from_slice(b".."),
+            SL_CURRENT => out.push(b'.'),
+            SL_ROOT => {
+                is_root = true;
+                out.push(b'/');
+            }
+            _ => {} // unsupported component flags: libcdio warns and skips
+        }
+        comps = &comps[2 + clen..];
+        let continued = flags & SL_CONTINUE != 0;
+        // Separator after a finished component, unless it was a root component.
+        // At the end of an entry, only add it if the path continues in the next entry.
+        if !is_root && !continued && (comps.len() >= 2 || entry_continues) {
+            out.push(b'/');
+        }
+    }
 }
 
 pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
@@ -170,6 +326,7 @@ pub fn parse_dir_record(b: &[u8]) -> Result<DirRecord, Error> {
         extent_lba: le32(b, 2),
         size: le32(b, 10),
         is_dir: b[25] & 0x02 != 0,
+        time: DirTime::parse(&b[18..25]),
         rr,
     })
 }
@@ -593,5 +750,106 @@ mod tests {
             .unwrap()
             .expect("found by RR name");
         assert_eq!(iso.read_file(&rec).unwrap(), b"hello\n");
+    }
+
+    fn sl(entry_flags: u8, comps: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (f, t) in comps {
+            body.push(*f);
+            body.push(t.len() as u8);
+            body.extend_from_slice(t);
+        }
+        let mut e = vec![b'S', b'L', (5 + body.len()) as u8, 1, entry_flags];
+        e.extend(body);
+        e
+    }
+
+    #[test]
+    fn rock_ridge_symlink_targets() {
+        // ../README.md
+        let su = sl(0, &[(SL_PARENT, b""), (0, b"README.md")]);
+        assert_eq!(
+            parse_rock_ridge(&su).symlink.as_deref(),
+            Some("../README.md")
+        );
+        // /usr/bin/env
+        let su = sl(0, &[(SL_ROOT, b""), (0, b"usr"), (0, b"bin"), (0, b"env")]);
+        assert_eq!(
+            parse_rock_ridge(&su).symlink.as_deref(),
+            Some("/usr/bin/env")
+        );
+        // ./a
+        let su = sl(0, &[(SL_CURRENT, b""), (0, b"a")]);
+        assert_eq!(parse_rock_ridge(&su).symlink.as_deref(), Some("./a"));
+        // component continued inside one entry: "ab" + "cd" are one name
+        let su = sl(0, &[(SL_CONTINUE, b"ab"), (0, b"cd")]);
+        assert_eq!(parse_rock_ridge(&su).symlink.as_deref(), Some("abcd"));
+    }
+
+    #[test]
+    fn rock_ridge_symlink_spanning_entries() {
+        let mut su = sl(1, &[(0, b"dir"), (0, b"sub")]);
+        su.extend(sl(0, &[(0, b"file")]));
+        assert_eq!(
+            parse_rock_ridge(&su).symlink.as_deref(),
+            Some("dir/sub/file")
+        );
+    }
+
+    #[test]
+    fn symlink_display_size_is_target_length() {
+        let su = sl(0, &[(SL_PARENT, b""), (0, b"README.md")]);
+        let rec = parse_dir_record(&record_su(b"LINK.;1", 0, 0, false, &su)).unwrap();
+        assert_eq!(rec.size, 0);
+        assert_eq!(rec.display_size(), 12);
+    }
+
+    #[test]
+    fn symlink_malformed_does_not_panic() {
+        assert!(
+            parse_rock_ridge(&[b'S', b'L', 6, 1, 0, 9])
+                .symlink
+                .is_some()
+        );
+        let _ = parse_rock_ridge(&[b'S', b'L', 7, 1, 0, 0, 200]);
+    }
+
+    #[test]
+    fn dir_time_formats_like_iso_info() {
+        // 2026-12-02 13:06:41 GMT+0
+        let t = DirTime::parse(&[126, 12, 2, 13, 6, 41, 0]);
+        assert_eq!(t.format_utc(), "Dec 02 2026 13:06:41");
+        // same instant recorded as 18:36:41 at GMT+5:30 (22 quarter-hours)
+        let ist = DirTime::parse(&[126, 12, 2, 18, 36, 41, 22]);
+        assert_eq!(ist.unix_seconds(), t.unix_seconds());
+        assert_eq!(ist.format_utc(), "Dec 02 2026 13:06:41");
+        // negative offset: 08:00 at GMT-5 (-20) is 13:00 UTC
+        let west = DirTime::parse(&[126, 12, 2, 8, 0, 0, (-20i8) as u8]);
+        assert_eq!(west.format_utc(), "Dec 02 2026 13:00:00");
+    }
+
+    #[test]
+    fn dir_time_known_values() {
+        // 2000-01-01 00:00:00 UTC is 946684800 seconds after the epoch
+        assert_eq!(
+            DirTime::parse(&[100, 1, 1, 0, 0, 0, 0]).unix_seconds(),
+            946_684_800
+        );
+        // leap day 2024-02-29 12:00:00
+        let t = DirTime::parse(&[124, 2, 29, 12, 0, 0, 0]);
+        assert_eq!(t.format_utc(), "Feb 29 2024 12:00:00");
+        // unspecified date shows the epoch
+        assert_eq!(DirTime::default().format_utc(), "Jan 01 1970 00:00:00");
+        // an offset can roll the date back across a year boundary
+        let t = DirTime::parse(&[125, 1, 1, 1, 0, 0, 8]); // 2025-01-01 01:00 at +2h
+        assert_eq!(t.format_utc(), "Dec 31 2024 23:00:00");
+    }
+
+    #[test]
+    fn record_carries_time() {
+        let mut r = record(b"A.;1", 20, 0, false);
+        r[18..25].copy_from_slice(&[126, 12, 2, 13, 6, 41, 0]);
+        let rec = parse_dir_record(&r).unwrap();
+        assert_eq!(rec.time.format_utc(), "Dec 02 2026 13:06:41");
     }
 }
