@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub const SECTOR_SIZE: u64 = 2048;
 const PVD_SECTOR: u64 = 16;
+const MAX_DEPTH: usize = 32;
 
 #[derive(Debug)]
 pub enum Error {
@@ -150,6 +151,71 @@ impl<R: Read + Seek> Iso<R> {
         let root = self.pvd.root.clone();
         self.read_dir(&root)
     }
+
+    /// Recursively list every file and directory as `(path, record)`, like `find . -print`.
+    /// `.` and `..` entries are skipped.
+    pub fn walk(&mut self) -> Result<Vec<(String, DirRecord)>, Error> {
+        let root = self.pvd.root.clone();
+        let mut out = Vec::new();
+        self.walk_dir(&root, "", 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn walk_dir(
+        &mut self,
+        dir: &DirRecord,
+        prefix: &str,
+        depth: usize,
+        out: &mut Vec<(String, DirRecord)>,
+    ) -> Result<(), Error> {
+        // ISO 9660 limits nesting to 8 levels; the cap also guards against loops
+        // in a corrupt image.
+        if depth > MAX_DEPTH {
+            return Err(Error::BadRecord);
+        }
+        for rec in self.read_dir(dir)? {
+            if rec.name == "." || rec.name == ".." {
+                continue;
+            }
+            let path = format!("{prefix}/{}", rec.name);
+            out.push((path.clone(), rec.clone()));
+            if rec.is_dir {
+                self.walk_dir(&rec, &path, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the contents of a file record.
+    pub fn read_file(&mut self, rec: &DirRecord) -> Result<Vec<u8>, Error> {
+        let mut data = vec![0u8; rec.size as usize];
+        self.reader.seek(SeekFrom::Start(rec.extent_lba as u64 * SECTOR_SIZE))?;
+        self.reader.read_exact(&mut data)?;
+        Ok(data)
+    }
+
+    /// Find an entry by path such as `/sub/b.txt`. Matching ignores case and the
+    /// `;1` version suffix, since plain ISO 9660 names are uppercase and versioned.
+    pub fn find(&mut self, path: &str) -> Result<Option<DirRecord>, Error> {
+        let mut cur = self.pvd.root.clone();
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            let want = normalize(part);
+            let found = self
+                .read_dir(&cur)?
+                .into_iter()
+                .find(|r| r.name != "." && r.name != ".." && normalize(&r.name) == want);
+            match found {
+                Some(r) => cur = r,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(cur))
+    }
+}
+
+fn normalize(name: &str) -> String {
+    let base = name.split(';').next().unwrap_or(name);
+    base.trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -176,32 +242,42 @@ mod tests {
         r
     }
 
-    /// Hand-built image: PVD at sector 16, terminator at 17, root dir at sector 18.
+    /// Hand-built image. Sectors: 16 PVD, 17 terminator, 18 root dir, 19 /SUB dir,
+    /// 20 A.TXT data, 21 SUB/B.TXT data.
     fn synthetic() -> Vec<u8> {
-        let mut img = vec![0u8; 20 * SECTOR_SIZE as usize];
-        let pvd = 16 * SECTOR_SIZE as usize;
+        let ss = SECTOR_SIZE as usize;
+        let mut img = vec![0u8; 24 * ss];
+        let pvd = 16 * ss;
         img[pvd] = 1;
         put(&mut img, pvd + 1, b"CD001");
         img[pvd + 6] = 1;
         put(&mut img, pvd + 8, &[b' '; 32]);
         put(&mut img, pvd + 40, b"TESTVOL                         ");
-        img[pvd + 80..pvd + 84].copy_from_slice(&20u32.to_le_bytes());
+        img[pvd + 80..pvd + 84].copy_from_slice(&24u32.to_le_bytes());
         img[pvd + 128..pvd + 130].copy_from_slice(&2048u16.to_le_bytes());
-        let root = record(&[0], 18, 2048, true);
-        let mut root34 = root.clone();
+        let mut root34 = record(&[0], 18, 2048, true);
         root34.truncate(34);
         root34[0] = 34;
         put(&mut img, pvd + 156, &root34);
-        let term = 17 * SECTOR_SIZE as usize;
+        let term = 17 * ss;
         img[term] = 255;
         put(&mut img, term + 1, b"CD001");
 
-        let mut dir = Vec::new();
-        dir.extend(record(&[0], 18, 2048, true));
-        dir.extend(record(&[1], 18, 2048, true));
-        dir.extend(record(b"A.TXT;1", 19, 6, false));
-        dir.extend(record(b"SUB", 19, 2048, true));
-        put(&mut img, 18 * SECTOR_SIZE as usize, &dir);
+        let mut root = Vec::new();
+        root.extend(record(&[0], 18, 2048, true));
+        root.extend(record(&[1], 18, 2048, true));
+        root.extend(record(b"A.TXT;1", 20, 6, false));
+        root.extend(record(b"SUB", 19, 2048, true));
+        put(&mut img, 18 * ss, &root);
+
+        let mut sub = Vec::new();
+        sub.extend(record(&[0], 19, 2048, true));
+        sub.extend(record(&[1], 18, 2048, true));
+        sub.extend(record(b"B.TXT;1", 21, 6, false));
+        put(&mut img, 19 * ss, &sub);
+
+        put(&mut img, 20 * ss, b"hello\n");
+        put(&mut img, 21 * ss, b"world\n");
         img
     }
 
@@ -209,6 +285,7 @@ mod tests {
     fn parses_pvd() {
         let iso = Iso::new(Cursor::new(synthetic())).unwrap();
         assert_eq!(iso.pvd.volume_id, "TESTVOL");
+        assert_eq!(iso.pvd.volume_space_size, 24);
         assert_eq!(iso.pvd.logical_block_size, 2048);
         assert_eq!(iso.pvd.root.extent_lba, 18);
     }
@@ -232,5 +309,22 @@ mod tests {
     fn rejects_garbage() {
         let r = Iso::new(Cursor::new(vec![0u8; 40 * 2048]));
         assert!(matches!(r, Err(Error::NotIso9660)));
+    }
+
+    #[test]
+    fn walks_recursively() {
+        let mut iso = Iso::new(Cursor::new(synthetic())).unwrap();
+        let paths: Vec<_> = iso.walk().unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(paths, vec!["/A.TXT;1", "/SUB", "/SUB/B.TXT;1"]);
+    }
+
+    #[test]
+    fn reads_files_by_path() {
+        let mut iso = Iso::new(Cursor::new(synthetic())).unwrap();
+        let rec = iso.find("/sub/b.txt").unwrap().expect("found");
+        assert_eq!(iso.read_file(&rec).unwrap(), b"world\n");
+        let rec = iso.find("a.txt").unwrap().expect("found");
+        assert_eq!(iso.read_file(&rec).unwrap(), b"hello\n");
+        assert!(iso.find("/nope").unwrap().is_none());
     }
 }
