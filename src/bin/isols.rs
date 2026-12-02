@@ -26,6 +26,12 @@ fn main() {
             println!("Space (blks): {}", iso.pvd.volume_space_size);
             println!("Root extent : {}\n", iso.pvd.root.extent_lba);
             for (p, e) in iso.walk().expect("walk") {
+                // Show names as libcdio does (lowercase, ";1" stripped).
+                let p = p
+                    .split('/')
+                    .map(|c| iso9660_rs::name_translate(c.as_bytes(), 0))
+                    .collect::<Vec<_>>()
+                    .join("/");
                 println!(
                     "{} [LSN {:>6}] {:>10}  {}",
                     if e.is_dir { "d" } else { "-" },

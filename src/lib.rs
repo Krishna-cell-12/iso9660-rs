@@ -213,6 +213,43 @@ impl<R: Read + Seek> Iso<R> {
     }
 }
 
+/// Translate a raw ISO 9660 name the way libcdio's `iso9660_name_translate_ext` does:
+/// lowercase (unless `joliet_level` is non-zero), drop a trailing `.;1` or `;1`,
+/// and turn any remaining `;` into `.`. Processing stops at an embedded NUL.
+pub fn name_translate(old: &[u8], joliet_level: u8) -> String {
+    let len = old.len();
+    let mut out = Vec::with_capacity(len);
+    for (i, &b) in old.iter().enumerate() {
+        if b == 0 {
+            break;
+        }
+        let mut c = b;
+        if joliet_level == 0 {
+            c = c.to_ascii_lowercase();
+        }
+        // Drop trailing ".;1" (ISO 9660:1988 7.5.1 requires the period).
+        if c == b'.' && i + 3 == len && old[i + 1] == b';' && old[i + 2] == b'1' {
+            break;
+        }
+        // Drop trailing ";1".
+        if c == b';' && i + 2 == len && old[i + 1] == b'1' {
+            break;
+        }
+        if c == b';' {
+            c = b'.';
+        }
+        out.push(c);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl DirRecord {
+    /// The name as libcdio would show it for a plain ISO 9660 (non-Joliet) tree.
+    pub fn translated_name(&self) -> String {
+        name_translate(self.name.as_bytes(), 0)
+    }
+}
+
 fn normalize(name: &str) -> String {
     let base = name.split(';').next().unwrap_or(name);
     base.trim_end_matches('.').to_ascii_lowercase()
@@ -326,5 +363,21 @@ mod tests {
         let rec = iso.find("a.txt").unwrap().expect("found");
         assert_eq!(iso.read_file(&rec).unwrap(), b"hello\n");
         assert!(iso.find("/nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn name_translation_matches_libcdio() {
+        let t = |n: &str| name_translate(n.as_bytes(), 0);
+        assert_eq!(t("A.TXT;1"), "a.txt");
+        assert_eq!(t("README.;1"), "readme"); // trailing ".;1" dropped
+        assert_eq!(t("DIR"), "dir");
+        assert_eq!(t("A;1"), "a");
+        assert_eq!(t("FILE;2"), "file.2"); // other versions: ';' becomes '.'
+        assert_eq!(t("FOO.BAR;12"), "foo.bar.12");
+        assert_eq!(t(";1"), "");
+        assert_eq!(t(""), "");
+        assert_eq!(t("AB\0CD"), "ab"); // stops at NUL
+        // Joliet keeps case
+        assert_eq!(name_translate(b"MiXed;1", 3), "MiXed");
     }
 }
